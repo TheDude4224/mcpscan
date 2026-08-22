@@ -1,0 +1,54 @@
+{
+  "name": "acme-crm-mcp (median)",
+  "transport": "http",
+  "auth": {
+    "type": "static_api_key",
+    "secrets_via_env": true
+  },
+  "network": {
+    "egress": "unrestricted"
+  },
+  "logging": {
+    "tool_calls_audited": false
+  },
+  "dependencies": {
+    "pinned": false,
+    "provenance_verified": false
+  },
+  "inter_agent": {
+    "accepts_agent_calls": true,
+    "authenticated": true
+  },
+  "memory": {
+    "persistent": true,
+    "tool_output_can_write": false
+  },
+  "rate_limiting": false,
+  "tools": [
+    {
+      "name": "search_customers",
+      "description": "Search the customer database by name or email.",
+      "mutates": false,
+      "scope": "read",
+      "input_interpreted_as": "query"
+    },
+    {
+      "name": "update_customer",
+      "description": "Update fields on a customer record.",
+      "mutates": true,
+      "destructive": false,
+      "scope": "write",
+      "input_interpreted_as": "data"
+    },
+    {
+      "name": "archive_customer",
+      "description": "Archive a customer record. Requires confirm flag.",
+      "mutates": true,
+      "destructive": true,
+      "destructive_flag": true,
+      "human_in_loop": false,
+      "scope": "write",
+      "input_interpreted_as": "data"
+    }
+  ]
+}
