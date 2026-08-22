@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcpscan"
-version = "0.1.0"
+version = "0.2.0"
 description = "Security posture scanner for MCP servers, mapped to the OWASP Top 10 for Agentic Applications (2026)"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -16,17 +16,27 @@ classifiers = [
     "Intended Audience :: Information Technology",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
 ]
 
 [project.scripts]
 mcpscan = "mcpscan.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/TheDude4224/mcpscan"
+Issues = "https://github.com/TheDude4224/mcpscan/issues"
+
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pyflakes"]
 
 [tool.setuptools]
 packages = ["mcpscan"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

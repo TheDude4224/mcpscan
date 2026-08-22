@@ -27,17 +27,25 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Lint
+        run: python -m pyflakes mcpscan tests
+
       - name: Run tests
         run: python -m pytest tests/ -q
 
+      - name: python -m mcpscan entry point
+        run: python -m mcpscan --version
+
       - name: Scan the example manifests (smoke test of the CLI)
         run: |
-          mcpscan scan examples/hardened_server.json --min-score 90
-          mcpscan scan examples/typical_server.json --format json > /dev/null
+          python -m mcpscan scan examples/hardened_server.json --min-score 90
+          python -m mcpscan scan examples/typical_server.json --format json
+          python -m mcpscan scan examples/hardened_server.json examples/typical_server.json --format json
+          python -m mcpscan schema > /dev/null
 
       - name: Confirm the insecure example still fails the gate
         run: |
-          if mcpscan scan examples/insecure_server.json --min-score 70 > /dev/null; then
+          if python -m mcpscan scan examples/insecure_server.json --min-score 70 > /dev/null; then
             echo "::error::insecure example unexpectedly passed the --min-score gate"
             exit 1
           fi

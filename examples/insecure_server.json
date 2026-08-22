@@ -1,5 +1,5 @@
 {
-  "name": "acme-crm-mcp (typical)",
+  "name": "acme-crm-mcp (insecure)",
   "transport": "http",
   "auth": {
     "type": "static_api_key",

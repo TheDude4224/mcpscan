@@ -4,7 +4,21 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List
+from typing import Any, Dict, List
+
+from .schema import ManifestError, validate_document
+
+# Re-exported so callers can `from mcpscan.model import ManifestError`.
+__all__ = [
+    "ASI",
+    "Finding",
+    "ManifestError",
+    "Report",
+    "SEVERITY_WEIGHT",
+    "ServerManifest",
+    "Severity",
+    "Tool",
+]
 
 
 class Severity(str, Enum):
@@ -39,20 +53,25 @@ ASI = {
 }
 
 
+def _obj(d: Dict[str, Any], key: str) -> Dict[str, Any]:
+    value = d.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 @dataclass
 class Tool:
     name: str
     description: str = ""
     mutates: bool = False
     destructive: bool = False
-    destructive_flag: bool = False        # does the tool require an explicit confirm flag?
+    destructive_flag: bool = False
     human_in_loop: bool = False
     free_form_input: bool = False
     input_interpreted_as: str = "data"    # data | query | code | shell | path
     scope: str = "read"                   # read | write | admin
 
     @staticmethod
-    def from_dict(d: dict) -> "Tool":
+    def from_dict(d: Dict[str, Any]) -> "Tool":
         return Tool(
             name=d["name"],
             description=d.get("description", ""),
@@ -69,10 +88,11 @@ class Tool:
 @dataclass
 class ServerManifest:
     name: str
-    transport: str = "stdio"              # stdio | http | sse
-    auth_type: str = "none"              # none | static_api_key | pat | oauth | workload_identity
-    secrets_via_env: bool = False
-    egress: str = "unrestricted"         # unrestricted | allowlist | none
+    transport: str = "stdio"              # stdio | http | sse | streamable-http
+    auth_type: str = "none"               # none | static_api_key | pat | oauth | workload_identity
+    # Fail closed: omitting the field means we assume secrets *are* in the environment.
+    secrets_via_env: bool = True
+    egress: str = "unrestricted"          # unrestricted | allowlist | none
     tool_calls_audited: bool = False
     deps_pinned: bool = False
     deps_provenance_verified: bool = False
@@ -84,18 +104,20 @@ class ServerManifest:
     tools: List[Tool] = field(default_factory=list)
 
     @staticmethod
-    def from_dict(d: dict) -> "ServerManifest":
-        auth = d.get("auth", {})
-        net = d.get("network", {})
-        log = d.get("logging", {})
-        deps = d.get("dependencies", {})
-        ia = d.get("inter_agent", {})
-        mem = d.get("memory", {})
+    def from_dict(d: Dict[str, Any]) -> "ServerManifest":
+        validate_document(d)
+        auth = _obj(d, "auth")
+        net = _obj(d, "network")
+        log = _obj(d, "logging")
+        deps = _obj(d, "dependencies")
+        ia = _obj(d, "inter_agent")
+        mem = _obj(d, "memory")
+        tools_raw = d.get("tools", [])
         return ServerManifest(
-            name=d["name"],
+            name=d["name"].strip(),
             transport=d.get("transport", "stdio"),
             auth_type=auth.get("type", "none"),
-            secrets_via_env=auth.get("secrets_via_env", False),
+            secrets_via_env=auth.get("secrets_via_env", True),
             egress=net.get("egress", "unrestricted"),
             tool_calls_audited=log.get("tool_calls_audited", False),
             deps_pinned=deps.get("pinned", False),
@@ -105,13 +127,25 @@ class ServerManifest:
             memory_persistent=mem.get("persistent", False),
             tool_output_can_write_memory=mem.get("tool_output_can_write", False),
             rate_limiting=d.get("rate_limiting", False),
-            tools=[Tool.from_dict(t) for t in d.get("tools", [])],
+            tools=[Tool.from_dict(t) for t in tools_raw],
         )
 
     @staticmethod
     def load(path: str) -> "ServerManifest":
-        with open(path, "r", encoding="utf-8") as fh:
-            return ServerManifest.from_dict(json.load(fh))
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            raise ManifestError(f"{path}: file not found") from None
+        except OSError as exc:
+            err = exc.strerror or str(exc)
+            raise ManifestError(f"{path}: cannot read file ({err})") from exc
+        except json.JSONDecodeError as exc:
+            raise ManifestError(f"{path}: invalid JSON ({exc})") from exc
+        try:
+            return ServerManifest.from_dict(raw)
+        except ManifestError as exc:
+            raise ManifestError(f"{path}: {exc}") from exc
 
 
 @dataclass
@@ -122,9 +156,9 @@ class Finding:
     asi: str                              # OWASP ASI category id
     detail: str
     remediation: str
-    affected: List[str] = field(default_factory=list)  # tool names, if tool-scoped
+    affected: List[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "check_id": self.check_id,
             "title": self.title,
@@ -143,17 +177,22 @@ class Report:
     score: int
     grade: str
     findings: List[Finding]
+    scanner_version: str = ""
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
             "server": self.server,
             "score": self.score,
             "grade": self.grade,
             "summary": self.severity_counts(),
             "findings": [f.to_dict() for f in self.findings],
         }
+        if self.scanner_version:
+            out["scanner"] = "mcpscan"
+            out["scanner_version"] = self.scanner_version
+        return out
 
-    def severity_counts(self) -> dict:
+    def severity_counts(self) -> Dict[str, int]:
         counts = {s.value: 0 for s in Severity}
         for f in self.findings:
             counts[f.severity.value] += 1

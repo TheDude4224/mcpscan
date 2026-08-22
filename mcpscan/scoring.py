@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import List
 
+from . import __version__
 from .model import Finding, Report, SEVERITY_WEIGHT
 
 
@@ -25,4 +26,10 @@ def grade(value: int) -> str:
 
 def build_report(server_name: str, findings: List[Finding]) -> Report:
     s = score(findings)
-    return Report(server=server_name, score=s, grade=grade(s), findings=findings)
+    return Report(
+        server=server_name,
+        score=s,
+        grade=grade(s),
+        findings=findings,
+        scanner_version=__version__,
+    )

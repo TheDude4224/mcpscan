@@ -10,4 +10,17 @@ handling, transport, and deployment posture. It does NOT probe live third-party 
 Populate the manifest from a server's advertised capabilities plus its deployment config,
 for servers you own or are authorized to assess.
 """
-__version__ = "0.1.0"
+from .model import Finding, ManifestError, Report, ServerManifest, Tool
+from .schema import json_schema, validate_document
+
+__version__ = "0.2.0"
+__all__ = [
+    "Finding",
+    "ManifestError",
+    "Report",
+    "ServerManifest",
+    "Tool",
+    "json_schema",
+    "validate_document",
+    "__version__",
+]

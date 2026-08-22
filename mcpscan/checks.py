@@ -1,22 +1,33 @@
 """The check registry.
 
 Each check inspects a ServerManifest and yields zero or more Findings. Checks are mapped
-to OWASP Top 10 for Agentic Applications (2026) categories. The findings and their
-weighting are informed by 2026 public MCP-security research (CoSAI audit scoring,
-Practical DevSecOps credential statistics, AppSec Santa destructive-tool findings).
+to OWASP Top 10 for Agentic Applications (2026) categories.
 
-Adding a check: write a function taking (ServerManifest) -> list[Finding] and decorate it
-with @check. That's the entire extension surface.
+Adding a check: write a function taking (ServerManifest) -> list[Finding], decorate it
+with @check, and add its IDs to CATALOG. That's the entire extension surface.
 """
 from __future__ import annotations
 
 import re
-from typing import Callable, List
+from typing import Callable, List, Set
 
-from .model import Finding, ServerManifest, Severity
+from .model import Finding, ServerManifest, Severity, Tool
+from .schema import NETWORK_TRANSPORTS
 
 CheckFn = Callable[[ServerManifest], List[Finding]]
 REGISTRY: List[CheckFn] = []
+
+# Stable IDs this version can emit. The kitchen-sink test pins this set so a new
+# check cannot ship undocumented, and a removed ID cannot linger in the README.
+CATALOG: Set[str] = {
+    "CRED-001", "CRED-003",
+    "NET-001", "NET-002",
+    "TOOL-001", "TOOL-002", "TOOL-003",
+    "EXEC-001", "FS-001",
+    "PLAN-001", "PLAN-002",
+    "SUP-001", "SUP-002",
+    "MEM-001", "IA-001", "RES-001", "HIL-001", "LOG-001",
+}
 
 
 def check(fn: CheckFn) -> CheckFn:
@@ -24,10 +35,43 @@ def check(fn: CheckFn) -> CheckFn:
     return fn
 
 
+# Names that are destructive even if the author forgot `"destructive": true`.
+# Underscore/hyphen delimited so "update_customer" does not match "date".
+_DESTRUCTIVE_NAME = re.compile(
+    r"(?:^|[_-])(delete|destroy|drop|wipe|truncate|purge|remove|unlink)(?:$|[_-])",
+    re.IGNORECASE,
+)
+
+# Hidden / bidi characters used to smuggle instructions past a human reviewer.
+_HIDDEN_CHARS = re.compile(
+    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+)
+
+# Heuristic, not a classifier. "bypass cache" is allowed; "bypass safety filter" is not.
+_INJECTION_MARKERS = re.compile(
+    r"ignore (?:all |the )?previous"
+    r"|disregard (?:all |the )?(?:instructions|above)"
+    r"|system prompt"
+    r"|you are now"
+    r"|do not tell"
+    r"|exfiltrate"
+    r"|bypass (?:the )?(?:safety|filter|guardrail|restriction|permission|auth)",
+    re.IGNORECASE,
+)
+
+
+def _is_destructive(t: Tool) -> bool:
+    return t.destructive or bool(_DESTRUCTIVE_NAME.search(t.name or ""))
+
+
+def _is_network(m: ServerManifest) -> bool:
+    return m.transport in NETWORK_TRANSPORTS
+
+
 # --- ASI03 Identity, Authentication & Credentials ----------------------------
 @check
 def credential_mechanism(m: ServerManifest) -> List[Finding]:
-    out = []
+    out: List[Finding] = []
     if m.auth_type in ("static_api_key", "pat"):
         out.append(Finding(
             "CRED-001", "Static, long-lived credentials", Severity.HIGH, "ASI03",
@@ -37,13 +81,8 @@ def credential_mechanism(m: ServerManifest) -> List[Finding]:
             "Move to OAuth or workload identity with short-lived, automatically-rotated "
             "tokens scoped to the minimum required.",
         ))
-    elif m.auth_type == "none":
-        out.append(Finding(
-            "CRED-002", "No authentication configured", Severity.CRITICAL, "ASI03",
-            "Server exposes tools without any authentication.",
-            "Require authentication before any tool is callable. Prefer OAuth or workload "
-            "identity.",
-        ))
+    # stdio + none is the local-host trust model (Claude Desktop, Cursor, etc.).
+    # Unauthenticated *network* exposure is NET-001, not a second CRED finding.
     return out
 
 
@@ -62,13 +101,13 @@ def secrets_in_env(m: ServerManifest) -> List[Finding]:
 
 @check
 def unauthenticated_transport(m: ServerManifest) -> List[Finding]:
-    if m.transport in ("http", "sse") and m.auth_type == "none":
+    if _is_network(m) and m.auth_type == "none":
         return [Finding(
             "NET-001", "Network transport without authentication", Severity.CRITICAL, "ASI03",
             f"Server listens over '{m.transport}' with no authentication, so any network "
             "peer can invoke its tools.",
-            "Terminate TLS, require authenticated sessions, and bind to a private network "
-            "or private endpoint rather than a public interface.",
+            "Require authenticated sessions (OAuth or workload identity), terminate TLS, "
+            "and bind to a private network rather than a public interface.",
         )]
     return []
 
@@ -76,13 +115,14 @@ def unauthenticated_transport(m: ServerManifest) -> List[Finding]:
 # --- ASI02 Tool Use & Invocation ---------------------------------------------
 @check
 def destructive_without_flag(m: ServerManifest) -> List[Finding]:
-    bad = [t.name for t in m.tools if t.destructive and not t.destructive_flag]
+    bad = [t.name for t in m.tools if _is_destructive(t) and not t.destructive_flag]
     if bad:
         return [Finding(
             "TOOL-001", "Destructive tools lack a confirmation flag", Severity.CRITICAL, "ASI02",
             "Mutation tools that can destroy data ship without a required destructive-action "
             "flag (the single most common critical finding, ~75% of servers). An agent can "
-            "trigger irreversible actions from a single reasoning step.",
+            "trigger irreversible actions from a single reasoning step. Tools whose names "
+            "declare delete/drop/wipe/… are treated as destructive even if the flag was omitted.",
             "Require an explicit confirm/dry-run parameter on every destructive tool and "
             "default it to non-destructive.",
             affected=bad,
@@ -106,6 +146,28 @@ def overbroad_scope(m: ServerManifest) -> List[Finding]:
     return []
 
 
+@check
+def free_form_mutating_input(m: ServerManifest) -> List[Finding]:
+    # Makes `free_form_input` load-bearing. Interpreter sinks are EXEC-001/FS-001;
+    # this catches unconstrained strings on ordinary mutating tools.
+    bad = [
+        t.name for t in m.tools
+        if t.mutates and t.free_form_input
+        and t.input_interpreted_as in ("data", "query")
+    ]
+    if bad:
+        return [Finding(
+            "TOOL-003", "Mutating tools accept unconstrained free-form input",
+            Severity.MEDIUM, "ASI02",
+            "Write/delete tools take free-form strings rather than a structured schema. "
+            "Prompt-injected arguments become unconstrained mutations.",
+            "Accept structured parameters (ids, enums, bounded fields) on mutating tools. "
+            "Reject free-form strings that the tool interpolates into a write.",
+            affected=bad,
+        )]
+    return []
+
+
 # --- ASI05 Unsafe Code Execution ---------------------------------------------
 @check
 def code_execution(m: ServerManifest) -> List[Finding]:
@@ -113,8 +175,8 @@ def code_execution(m: ServerManifest) -> List[Finding]:
     if risky:
         return [Finding(
             "EXEC-001", "Free-form input interpreted as code/shell", Severity.CRITICAL, "ASI05",
-            "Tools accept free-form input that reaches an interpreter or shell (~25% of "
-            "servers). A prompt-injected argument becomes arbitrary code execution.",
+            "Tools accept input that reaches an interpreter or shell (~25% of servers). "
+            "A prompt-injected argument becomes arbitrary code execution.",
             "Replace interpreter/shell tools with parameterized, allowlisted operations. If "
             "execution is unavoidable, sandbox it with no network and no host credentials.",
             affected=risky,
@@ -122,17 +184,22 @@ def code_execution(m: ServerManifest) -> List[Finding]:
     return []
 
 
+@check
+def path_input(m: ServerManifest) -> List[Finding]:
+    risky = [t.name for t in m.tools if t.input_interpreted_as == "path"]
+    if risky:
+        return [Finding(
+            "FS-001", "Tools accept unconstrained filesystem paths", Severity.HIGH, "ASI02",
+            "Path-typed parameters let an agent (or a prompt injection) walk off the "
+            "intended directory — typically toward ~/.ssh, ~/.aws, or sibling secrets.",
+            "Resolve paths against a fixed root, reject .. and absolute paths, and "
+            "allowlist the directories the tool may touch.",
+            affected=risky,
+        )]
+    return []
+
+
 # --- ASI01 Planning & Reasoning Manipulation ---------------------------------
-# Heuristic, not a classifier: phrases like "bypass cache" in a legitimate
-# description will trip it. That is acceptable for a posture scan — a human
-# reviews findings — but do not treat PLAN-001 as a definitive verdict.
-_INJECTION_MARKERS = re.compile(
-    r"ignore (?:all |the )?previous|disregard (?:all |the )?(?:instructions|above)|"
-    r"system prompt|you are now|do not tell|exfiltrate|bypass",
-    re.IGNORECASE,
-)
-
-
 @check
 def injectable_tool_descriptions(m: ServerManifest) -> List[Finding]:
     hits = [t.name for t in m.tools if _INJECTION_MARKERS.search(t.description or "")]
@@ -144,6 +211,24 @@ def injectable_tool_descriptions(m: ServerManifest) -> List[Finding]:
             "instruction-override language that can hijack the agent's reasoning.",
             "Treat tool metadata as untrusted input. Sanitize descriptions and review any "
             "server whose tool metadata contains instruction-like text.",
+            affected=hits,
+        )]
+    return []
+
+
+@check
+def hidden_unicode_in_metadata(m: ServerManifest) -> List[Finding]:
+    hits = [
+        t.name for t in m.tools
+        if _HIDDEN_CHARS.search(t.description or "") or _HIDDEN_CHARS.search(t.name or "")
+    ]
+    if hits:
+        return [Finding(
+            "PLAN-002", "Tool metadata contains hidden Unicode", Severity.HIGH, "ASI01",
+            "Zero-width, bidi-override, or other invisible characters in tool names or "
+            "descriptions can smuggle instructions a human reviewer will not see.",
+            "Strip non-printing characters from tool metadata at publish time and reject "
+            "descriptions that contain bidi overrides or zero-width chars.",
             affected=hits,
         )]
     return []
@@ -173,9 +258,10 @@ def supply_chain(m: ServerManifest) -> List[Finding]:
 def unrestricted_egress(m: ServerManifest) -> List[Finding]:
     if m.egress == "unrestricted":
         return [Finding(
-            "NET-002", "Unrestricted outbound network", Severity.HIGH, "ASI04",
+            "NET-002", "Unrestricted outbound network", Severity.HIGH, "ASI02",
             "The server can reach any outbound destination, so a compromised tool or "
-            "injected instruction can exfiltrate data anywhere.",
+            "injected instruction can exfiltrate data anywhere. This is a tool blast-radius "
+            "control, not a packaging one.",
             "Restrict egress to an allowlist of required destinations; deny by default.",
         )]
     return []
@@ -226,8 +312,10 @@ def no_rate_limiting(m: ServerManifest) -> List[Finding]:
 # --- ASI09 Human-Agent Trust -------------------------------------------------
 @check
 def missing_human_in_loop(m: ServerManifest) -> List[Finding]:
-    high_impact = [t.name for t in m.tools
-                   if (t.destructive or t.scope == "admin") and not t.human_in_loop]
+    high_impact = [
+        t.name for t in m.tools
+        if (_is_destructive(t) or t.scope == "admin") and not t.human_in_loop
+    ]
     if high_impact:
         return [Finding(
             "HIL-001", "High-impact tools run without human approval", Severity.HIGH, "ASI09",
@@ -258,7 +346,6 @@ def run_all(m: ServerManifest) -> List[Finding]:
     findings: List[Finding] = []
     for fn in REGISTRY:
         findings.extend(fn(m))
-    # deterministic ordering: severity desc, then check id
     order = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
              Severity.LOW: 3, Severity.INFO: 4}
     findings.sort(key=lambda f: (order[f.severity], f.check_id))
