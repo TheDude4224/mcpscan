@@ -38,7 +38,7 @@ new surface.
 
 | Category | Checks |
 |---|---|
-| ASI01 Planning | prompt-injection markers in tool descriptions; hidden Unicode / bidi smuggling |
+| ASI01 Planning | prompt-injection markers in tool descriptions; hidden Unicode — zero-width, bidi override, variation selector, and Unicode tag block |
 | ASI02 Tool Use | destructive tools without a confirm flag (including `delete_*` name inference); admin-scoped tools; free-form input on mutating tools; unrestricted egress; unconstrained path params |
 | ASI03 Identity | static/long-lived creds; secrets in env; unauthenticated *network* transport |
 | ASI04 Supply Chain | unpinned deps; unverified provenance |
@@ -53,6 +53,21 @@ new surface.
 model (the MCP host spawns the process). The same configuration on `http` / `sse` /
 `streamable-http` is `NET-001` (CRITICAL), once — not double-counted as a credential finding.
 
+### Declared vs inferred
+
+Every report states how many of the ten server-level controls the manifest actually
+declares, and marks each finding that fired only because a control was *absent* rather
+than declared unsafe:
+
+```
+Controls declared: 0/10. 6 finding(s) below fired because a control was absent from the
+manifest rather than declared unsafe; those are marked *inferred*.
+```
+
+The penalty is the same either way — absent still means unsafe here — but a 56/F built
+entirely from omissions is a different message from a 56/F built from declared posture,
+and the report now says which one you are looking at.
+
 ## Run it
 
 ```bash
@@ -66,10 +81,16 @@ python3 -m mcpscan schema                                 # JSON Schema for the 
 pip install -e . && mcpscan scan examples/typical_server.json
 ```
 
-Exit codes: `0` pass, `1` a server scored below `--min-score`, `2` bad input (never a traceback).
+Exit codes: `0` pass, `1` a server scored below `--min-score`, `2` bad input (never a
+traceback). Worst outcome wins across a batch. A malformed manifest does not discard the
+rest: every target that parses is still reported, the failures go to stderr, and the run
+exits 2.
 
 `--format json` emits one report object for a single target, or a JSON array for several.
-`--format sarif` emits SARIF 2.1.0 (one run per server) for GitHub Code Scanning.
+`--format sarif` emits SARIF 2.1.0 (one run per server) for GitHub Code Scanning: every
+result carries a `locations` entry pointing at the scanned manifest, a stable
+`partialFingerprints` value, and a `security-severity` score so CRITICAL outranks HIGH
+rather than both flattening to `error`.
 
 Unknown enum values, stringly-typed booleans (`"false"`), `null` where an object/array
 belongs, and unknown fields are **errors**, not silent passes. A typo must not raise the
@@ -95,10 +116,12 @@ python3 -m pytest tests/ -q
 python3 -m pyflakes mcpscan tests
 ```
 
-Covers pinned example scores, per-category coverage, the full check catalog, suppression
-logic, name-inferred destructive tools, injection-marker true/false positives, hidden
-Unicode, path input, fail-closed validation (unknown enums, string booleans, nulls), both
-report formats plus SARIF, CLI error handling, JSON array output, and the `--min-score` gate.
+139 tests covering pinned example scores, per-category coverage, the full check catalog,
+suppression logic, destructive-name inference across five naming conventions (with the
+false-positive traps pinned), injection-marker true/false positives, every hidden-Unicode
+class including the tag block, Markdown-injection containment, declared-vs-inferred
+accounting, path input, fail-closed validation, schema/validator parity via `jsonschema`,
+SARIF ingestibility, batch resilience, and the `--min-score` gate.
 
 ## A note on the heuristics
 
@@ -108,9 +131,23 @@ cache" will not. That's acceptable for a posture scan where a human reviews find
 don't treat it as a verdict. The same caution applies to any single finding here: the
 score is a prioritization aid, not a substitute for review.
 
-Tool names matching `delete` / `drop` / `wipe` / `truncate` / `purge` / `remove` /
-`unlink` are treated as destructive even if `"destructive": true` was omitted. That is
-fail-closed: under-declaring risk must not raise the score.
+Tool names containing `delete` / `destroy` / `drop` / `wipe` / `truncate` / `purge` /
+`remove` / `unlink` / `erase` / `revoke` / `terminate` / `rm` are treated as destructive
+even if `"destructive": true` was omitted. That is fail-closed: under-declaring risk must
+not raise the score.
+
+Names are tokenised before matching, so `delete_customer`, `deleteCustomer`,
+`DeleteCustomer`, `customers.delete`, `drop-table` and `HTTPDelete` all match, while
+`dropdownOptions`, `undeleteRecord`, `removalPolicy` and `updateCustomer` do not. The one
+gap is an undelimited all-lowercase name (`deletecustomer`), which cannot be split without
+a dictionary — declare `"destructive": true` on those. `reset` is deliberately not a
+destructive verb: `reset_password` and `reset_filters` are common and benign, and a check
+that cries wolf gets configured away.
+
+Reports render every manifest-supplied string — server name, tool names — inside a
+Markdown code span, with invisible characters escaped to a visible `\u200b` form. A
+`PLAN-002` finding that printed its own zero-width characters verbatim would tell you
+nothing, and a tool name is attacker-controlled text.
 
 ## The manifest
 

@@ -20,8 +20,9 @@ and what you expected instead.
 ## What is and isn't a vulnerability here
 
 **In scope:** a check that silently fails to fire when it should, a crash on
-attacker-controlled manifest content, the scanner writing outside its working directory,
-or a typo / wrong type in a manifest raising the score (validation must fail closed).
+attacker-controlled manifest content, manifest-supplied text escaping its container in a
+generated report, the scanner writing outside its working directory, or a typo / wrong
+type in a manifest raising the score (validation must fail closed).
 
 **Not in scope:** a heuristic returning a false positive or false negative on a judgement
 call. `PLAN-001` (prompt-injection markers in tool descriptions) is a regex heuristic, not
@@ -33,4 +34,5 @@ useless, that's a bug report, not a security report.
 
 The 0–100 score is advisory and reflects the supplied manifest only. A score of 100 means
 "no configured checks fired against what you described," not "this server is secure."
-That disclaimer is printed on every report, including a clean one.
+That disclaimer is printed on every report, in every output format, including a clean
+one.
