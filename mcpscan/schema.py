@@ -54,7 +54,9 @@ def json_schema() -> Dict[str, Any]:
             "description": {"type": "string"},
             "version": {"type": "string"},
             "comment": {"type": "string"},
-            "name": {"type": "string", "minLength": 1},
+            # `pattern` as well as `minLength`: validate_document rejects a
+            # whitespace-only name, and the published schema must agree.
+            "name": {"type": "string", "minLength": 1, "pattern": r"\S"},
             "transport": {"type": "string", "enum": list(TRANSPORTS)},
             "auth": {
                 "type": "object",
@@ -110,7 +112,7 @@ def json_schema() -> Dict[str, Any]:
                     "required": ["name"],
                     "additionalProperties": False,
                     "properties": {
-                        "name": {"type": "string", "minLength": 1},
+                        "name": {"type": "string", "minLength": 1, "pattern": r"\S"},
                         "description": {"type": "string"},
                         "mutates": {"type": "boolean"},
                         "destructive": {"type": "boolean"},
@@ -183,7 +185,24 @@ def validate_document(raw: Any) -> Dict[str, Any]:
             )
         for i, tool in enumerate(tools):
             _validate_tool(tool, i)
+        _reject_duplicate_tools(tools)
     return raw
+
+
+def _reject_duplicate_tools(tools: Sequence[Any]) -> None:
+    """Two tools sharing a name make findings ambiguous — which one was flagged?
+
+    Stricter than json_schema(), which cannot express uniqueness by property.
+    """
+    seen: Dict[str, int] = {}
+    for i, tool in enumerate(tools):
+        name = tool["name"]
+        if name in seen:
+            raise ManifestError(
+                f"tools[{i}].name: duplicate tool name {name!r} "
+                f"(already declared at tools[{seen[name]}])"
+            )
+        seen[name] = i
 
 
 def _validate_tool(tool: Any, index: int) -> None:

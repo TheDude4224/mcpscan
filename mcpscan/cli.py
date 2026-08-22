@@ -18,18 +18,23 @@ from .model import ManifestError, Report, ServerManifest
 from .schema import json_schema
 from .scoring import build_report
 
+# Exit codes, worst-wins when a batch mixes outcomes.
+EXIT_OK = 0
+EXIT_BELOW_MIN_SCORE = 1
+EXIT_BAD_INPUT = 2
+
 
 def scan_one(path: str) -> Report:
     manifest = ServerManifest.load(path)
     findings = checks.run_all(manifest)
-    return build_report(manifest.name, findings)
+    return build_report(manifest.name, findings, manifest=manifest, source_path=path)
 
 
 def _expand_targets(targets: List[str]) -> List[str]:
     paths: List[str] = []
     seen = set()
     for t in targets:
-        matched = sorted(glob.glob(t))
+        matched = sorted(glob.glob(t, recursive=True))
         for path in (matched or [t]):
             if path not in seen:
                 seen.add(path)
@@ -66,37 +71,49 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "schema":
         print(json.dumps(json_schema(), indent=2))
-        return 0
+        return EXIT_OK
 
     if args.cmd == "scan":
         if args.min_score is not None and not 0 <= args.min_score <= 100:
             print("mcpscan: error: --min-score must be between 0 and 100", file=sys.stderr)
-            return 2
+            return EXIT_BAD_INPUT
 
+        # One unreadable manifest must not discard the reports for every other target:
+        # a --min-score gate over a directory is the advertised use case.
         paths = _expand_targets(args.targets)
         reports: List[Report] = []
+        failed = 0
         for path in paths:
             try:
                 reports.append(scan_one(path))
             except ManifestError as exc:
                 print(f"mcpscan: error: {exc}", file=sys.stderr)
-                return 2
+                failed += 1
 
-        if args.format == "json":
-            print(report_mod.to_json_many(reports))
-        elif args.format == "sarif":
-            print(report_mod.to_sarif(reports))
-        else:
-            for i, rpt in enumerate(reports):
-                if i:
-                    print("\n" + "=" * 70 + "\n")
-                print(report_mod.to_markdown(rpt))
+        if reports:
+            if args.format == "json":
+                print(report_mod.to_json_many(reports))
+            elif args.format == "sarif":
+                print(report_mod.to_sarif(reports))
+            else:
+                for i, rpt in enumerate(reports):
+                    if i:
+                        print("\n" + "=" * 70 + "\n")
+                    print(report_mod.to_markdown(rpt))
 
+        if failed:
+            plural = "s" if failed > 1 else ""
+            print(
+                f"mcpscan: {failed} manifest{plural} could not be scanned; "
+                f"{len(reports)} of {len(paths)} reported",
+                file=sys.stderr,
+            )
+            return EXIT_BAD_INPUT
         if args.min_score is not None and any(r.score < args.min_score for r in reports):
-            return 1
-        return 0
+            return EXIT_BELOW_MIN_SCORE
+        return EXIT_OK
 
-    return 2
+    return EXIT_BAD_INPUT
 
 
 if __name__ == "__main__":

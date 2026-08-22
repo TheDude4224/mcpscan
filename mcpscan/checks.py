@@ -5,20 +5,28 @@ to OWASP Top 10 for Agentic Applications (2026) categories.
 
 Adding a check: write a function taking (ServerManifest) -> list[Finding], decorate it
 with @check, and add its IDs to CATALOG. That's the entire extension surface.
+
+Invariant worth preserving: finding `detail` and `remediation` text is authored here.
+The only manifest-derived values interpolated into them are enum-validated (transport,
+auth.type). Free-form manifest strings — tool names especially — reach a report only via
+`Finding.affected`, which the renderer escapes. Do not interpolate a tool name or
+description into detail text without revisiting mcpscan/report.py.
 """
 from __future__ import annotations
 
 import re
-from typing import Callable, List, Set
+from typing import Callable, FrozenSet, List, Set
 
 from .model import Finding, ServerManifest, Severity, Tool
 from .schema import NETWORK_TRANSPORTS
+from .sources import cite
 
 CheckFn = Callable[[ServerManifest], List[Finding]]
 REGISTRY: List[CheckFn] = []
 
 # Stable IDs this version can emit. The kitchen-sink test pins this set so a new
 # check cannot ship undocumented, and a removed ID cannot linger in the README.
+# CRED-002 was never assigned; the gap is deliberate, not a missing check.
 CATALOG: Set[str] = {
     "CRED-001", "CRED-003",
     "NET-001", "NET-002",
@@ -35,16 +43,31 @@ def check(fn: CheckFn) -> CheckFn:
     return fn
 
 
-# Names that are destructive even if the author forgot `"destructive": true`.
-# Underscore/hyphen delimited so "update_customer" does not match "date".
-_DESTRUCTIVE_NAME = re.compile(
-    r"(?:^|[_-])(delete|destroy|drop|wipe|truncate|purge|remove|unlink)(?:$|[_-])",
-    re.IGNORECASE,
+# Verbs that make a tool destructive even if the author forgot `"destructive": true`.
+# `reset` is deliberately absent: reset_password / reset_filters are common and benign,
+# and a check that cries wolf gets configured away.
+DESTRUCTIVE_VERBS: FrozenSet[str] = frozenset({
+    "delete", "destroy", "drop", "wipe", "truncate", "purge", "remove",
+    "unlink", "erase", "revoke", "terminate", "rm",
+})
+
+# Split an identifier into words across the conventions MCP servers actually use:
+# snake_case, kebab-case, dotted.paths, camelCase and PascalCase (including the
+# acronym boundary in HTTPDelete). Matching whole words is what keeps `dropdownOptions`
+# and `undeleteRecord` from reading as destructive.
+_TOKEN_SPLIT = re.compile(
+    r"[^0-9A-Za-z]+"
+    r"|(?<=[a-z0-9])(?=[A-Z])"
+    r"|(?<=[A-Z])(?=[A-Z][a-z])"
 )
 
 # Hidden / bidi characters used to smuggle instructions past a human reviewer.
-_HIDDEN_CHARS = re.compile(
-    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+# U+E0000-E007F is the Unicode tag block, which encodes readable ASCII invisibly and
+# is the vector most often seen in the wild; U+FE00-FE0F are variation selectors,
+# which `str.isprintable()` considers printable, so they need naming explicitly.
+HIDDEN_CHARS = re.compile(
+    "[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff"
+    "\U000e0000-\U000e007f]"
 )
 
 # Heuristic, not a classifier. "bypass cache" is allowed; "bypass safety filter" is not.
@@ -60,8 +83,17 @@ _INJECTION_MARKERS = re.compile(
 )
 
 
+def name_tokens(name: str) -> List[str]:
+    """Lowercased words in an identifier. `deleteCustomer` -> ['delete', 'customer'].
+
+    Runs of lowercase with no delimiter (`deletecustomer`) cannot be split without a
+    dictionary and stay a single token; declare `"destructive": true` for those.
+    """
+    return [t.lower() for t in _TOKEN_SPLIT.split(name or "") if t]
+
+
 def _is_destructive(t: Tool) -> bool:
-    return t.destructive or bool(_DESTRUCTIVE_NAME.search(t.name or ""))
+    return t.destructive or bool(DESTRUCTIVE_VERBS.intersection(name_tokens(t.name)))
 
 
 def _is_network(m: ServerManifest) -> bool:
@@ -77,7 +109,7 @@ def credential_mechanism(m: ServerManifest) -> List[Finding]:
             "CRED-001", "Static, long-lived credentials", Severity.HIGH, "ASI03",
             f"Server authenticates with '{m.auth_type}'. Static keys and PATs do not "
             "expire, are widely over-scoped, and are the most common critical finding in "
-            "MCP audits (53% of servers rely on them).",
+            f"MCP audits{cite('CRED-001')}.",
             "Move to OAuth or workload identity with short-lived, automatically-rotated "
             "tokens scoped to the minimum required.",
         ))
@@ -88,13 +120,19 @@ def credential_mechanism(m: ServerManifest) -> List[Finding]:
 
 @check
 def secrets_in_env(m: ServerManifest) -> List[Finding]:
+    # Fires on an absent field too. A server that holds no credentials at all is not
+    # exempt by omission: say so with `auth.secrets_via_env: false` and the finding
+    # clears. Suppressing this whenever `auth.type` is "none" would hide the common
+    # case of a server with no inbound auth that still holds outbound API keys.
     if m.secrets_via_env:
         return [Finding(
             "CRED-003", "Secrets passed via environment variables", Severity.MEDIUM, "ASI03",
-            "Credentials are injected as environment variables (observed in ~79% of "
-            "servers). Env vars leak into child processes, crash dumps, and logs.",
+            f"Credentials are injected as environment variables{cite('CRED-003')}. Env "
+            "vars leak into child processes, crash dumps, and logs.",
             "Source secrets from a secrets manager at runtime; never bake them into the "
-            "process environment.",
+            "process environment. If this server holds no credentials, declare "
+            "`auth.secrets_via_env: false`.",
+            inferred=not m.states("auth.secrets_via_env"),
         )]
     return []
 
@@ -108,6 +146,7 @@ def unauthenticated_transport(m: ServerManifest) -> List[Finding]:
             "peer can invoke its tools.",
             "Require authenticated sessions (OAuth or workload identity), terminate TLS, "
             "and bind to a private network rather than a public interface.",
+            inferred=not m.states("auth.type"),
         )]
     return []
 
@@ -120,9 +159,9 @@ def destructive_without_flag(m: ServerManifest) -> List[Finding]:
         return [Finding(
             "TOOL-001", "Destructive tools lack a confirmation flag", Severity.CRITICAL, "ASI02",
             "Mutation tools that can destroy data ship without a required destructive-action "
-            "flag (the single most common critical finding, ~75% of servers). An agent can "
-            "trigger irreversible actions from a single reasoning step. Tools whose names "
-            "declare delete/drop/wipe/… are treated as destructive even if the flag was omitted.",
+            f"flag{cite('TOOL-001')}. An agent can trigger irreversible actions from a single "
+            "reasoning step. Tools whose names declare delete/drop/wipe/… are treated as "
+            "destructive even if the flag was omitted.",
             "Require an explicit confirm/dry-run parameter on every destructive tool and "
             "default it to non-destructive.",
             affected=bad,
@@ -175,7 +214,7 @@ def code_execution(m: ServerManifest) -> List[Finding]:
     if risky:
         return [Finding(
             "EXEC-001", "Free-form input interpreted as code/shell", Severity.CRITICAL, "ASI05",
-            "Tools accept input that reaches an interpreter or shell (~25% of servers). "
+            f"Tools accept input that reaches an interpreter or shell{cite('EXEC-001')}. "
             "A prompt-injected argument becomes arbitrary code execution.",
             "Replace interpreter/shell tools with parameterized, allowlisted operations. If "
             "execution is unavoidable, sandbox it with no network and no host credentials.",
@@ -220,15 +259,16 @@ def injectable_tool_descriptions(m: ServerManifest) -> List[Finding]:
 def hidden_unicode_in_metadata(m: ServerManifest) -> List[Finding]:
     hits = [
         t.name for t in m.tools
-        if _HIDDEN_CHARS.search(t.description or "") or _HIDDEN_CHARS.search(t.name or "")
+        if HIDDEN_CHARS.search(t.description or "") or HIDDEN_CHARS.search(t.name or "")
     ]
     if hits:
         return [Finding(
             "PLAN-002", "Tool metadata contains hidden Unicode", Severity.HIGH, "ASI01",
-            "Zero-width, bidi-override, or other invisible characters in tool names or "
-            "descriptions can smuggle instructions a human reviewer will not see.",
+            "Zero-width, bidi-override, variation-selector, or Unicode-tag characters in "
+            "tool names or descriptions can smuggle instructions a human reviewer will not "
+            "see. Affected names are printed below with the invisible characters escaped.",
             "Strip non-printing characters from tool metadata at publish time and reject "
-            "descriptions that contain bidi overrides or zero-width chars.",
+            "descriptions that contain bidi overrides, tag characters, or zero-width chars.",
             affected=hits,
         )]
     return []
@@ -244,12 +284,14 @@ def supply_chain(m: ServerManifest) -> List[Finding]:
             "Unpinned dependencies allow a compromised or malicious upstream release to be "
             "pulled without review.",
             "Pin all dependencies to hashes and update deliberately through review.",
+            inferred=not m.states("dependencies.pinned"),
         ))
     if not m.deps_provenance_verified:
         out.append(Finding(
             "SUP-002", "Dependency provenance not verified", Severity.LOW, "ASI04",
             "Provenance/signatures of dependencies and the server package are not verified.",
             "Verify signatures / SLSA provenance for the server and its dependencies.",
+            inferred=not m.states("dependencies.provenance_verified"),
         ))
     return out
 
@@ -263,6 +305,7 @@ def unrestricted_egress(m: ServerManifest) -> List[Finding]:
             "injected instruction can exfiltrate data anywhere. This is a tool blast-radius "
             "control, not a packaging one.",
             "Restrict egress to an allowlist of required destinations; deny by default.",
+            inferred=not m.states("network.egress"),
         )]
     return []
 
@@ -305,6 +348,7 @@ def no_rate_limiting(m: ServerManifest) -> List[Finding]:
             "tool invocation, causing cost blowups or cascading downstream failure.",
             "Rate-limit tool calls per agent/session and add circuit breakers on downstream "
             "dependencies.",
+            inferred=not m.states("rate_limiting"),
         )]
     return []
 
@@ -338,6 +382,7 @@ def no_action_audit(m: ServerManifest) -> List[Finding]:
             "detected, investigated, or replayed.",
             "Emit a tamper-evident audit record for every tool call (who, what, when, args, "
             "result) and retain it for investigation.",
+            inferred=not m.states("logging.tool_calls_audited"),
         )]
     return []
 

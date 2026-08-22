@@ -10,11 +10,20 @@ handling, transport, and deployment posture. It does NOT probe live third-party 
 Populate the manifest from a server's advertised capabilities plus its deployment config,
 for servers you own or are authorized to assess.
 """
-from .model import Finding, ManifestError, Report, ServerManifest, Tool
+from .model import (
+    POSTURE_CONTROLS,
+    Finding,
+    ManifestError,
+    Report,
+    ServerManifest,
+    Tool,
+)
 from .schema import json_schema, validate_document
 
-__version__ = "0.2.0"
+# Single source of truth for the version; pyproject.toml reads it from here.
+__version__ = "0.3.0"
 __all__ = [
+    "POSTURE_CONTROLS",
     "Finding",
     "ManifestError",
     "Report",

@@ -50,3 +50,35 @@ jobs:
             exit 1
           fi
           echo "insecure example correctly failed the gate"
+
+      - name: Confirm the sample report is regenerated, not hand-edited
+        run: |
+          python -m mcpscan scan examples/typical_server.json > /tmp/sample.md
+          diff -u examples/sample_report.md /tmp/sample.md \
+            || { echo "::error::examples/sample_report.md is stale — regenerate it"; exit 1; }
+
+      - name: Confirm SARIF is ingestible by GitHub Code Scanning
+        run: |
+          python -m mcpscan scan examples/insecure_server.json --format sarif > /tmp/out.sarif
+          python - <<'EOF'
+          import json
+          runs = json.load(open("/tmp/out.sarif"))["runs"]
+          results = [r for run in runs for r in run["results"]]
+          assert results, "no SARIF results produced"
+          for r in results:
+              assert r.get("locations"), f"{r['ruleId']} has no location"
+              assert r["properties"].get("security-severity"), f"{r['ruleId']} unranked"
+          print(f"{len(results)} SARIF results carry locations and severity")
+          EOF
+
+      - name: Confirm one bad manifest does not discard the rest of a batch
+        run: |
+          mkdir -p /tmp/batch
+          cp examples/hardened_server.json /tmp/batch/a.json
+          echo '{"name":"b","auth":{"type":"oauth2"}}' > /tmp/batch/b.json
+          cp examples/typical_server.json /tmp/batch/c.json
+          python -m mcpscan scan /tmp/batch/*.json --format json > /tmp/batch.json && rc=0 || rc=$?
+          test "$rc" = "2" || { echo "::error::expected exit 2, got $rc"; exit 1; }
+          python -c "
+          import json; s=[r['score'] for r in json.load(open('/tmp/batch.json'))]
+          assert s == [100, 32], s; print('valid reports survived a malformed sibling:', s)"
